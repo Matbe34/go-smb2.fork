@@ -60,8 +60,15 @@ func sessionSetup(conn *conn, i Initiator, ctx context.Context) (*session, error
 
 	p := PacketCodec(pkt)
 
-	if NtStatus(p.Status()) != STATUS_MORE_PROCESSING_REQUIRED {
-		return nil, &InvalidResponseError{fmt.Sprintf("expected status: %v, got %v", STATUS_MORE_PROCESSING_REQUIRED, NtStatus(p.Status()))}
+	// Optimistic GSSAPI mechs (notably Kerberos with an AP-REQ in the
+	// initial NegTokenInit) let the server complete authentication in a
+	// single round-trip — it returns STATUS_SUCCESS with the final
+	// SecurityBuffer right away. Accept both that and the conventional
+	// STATUS_MORE_PROCESSING_REQUIRED used by multi-leg mechs like NTLM.
+	status := NtStatus(p.Status())
+	oneRoundTrip := status == STATUS_SUCCESS
+	if status != STATUS_MORE_PROCESSING_REQUIRED && !oneRoundTrip {
+		return nil, &InvalidResponseError{fmt.Sprintf("expected status: %v, got %v", STATUS_MORE_PROCESSING_REQUIRED, status)}
 	}
 
 	res, err := accept(SMB2_SESSION_SETUP, pkt)
@@ -123,9 +130,11 @@ func sessionSetup(conn *conn, i Initiator, ctx context.Context) (*session, error
 	// But, we should not permit access from receiver until the session information is completed.
 	conn.session = s
 
-	rr, err = s.send(req, ctx)
-	if err != nil {
-		return nil, err
+	if !oneRoundTrip {
+		rr, err = s.send(req, ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	if s.sessionFlags&(SMB2_SESSION_FLAG_IS_GUEST|SMB2_SESSION_FLAG_IS_NULL) == 0 {
@@ -168,12 +177,14 @@ func sessionSetup(conn *conn, i Initiator, ctx context.Context) (*session, error
 				return nil, &InternalError{err.Error()}
 			}
 		case SMB311:
-			switch conn.preauthIntegrityHashId {
-			case SHA512:
-				h := sha512.New()
-				h.Write(s.preauthIntegrityHashValue[:])
-				h.Write(rr.pkt)
-				h.Sum(s.preauthIntegrityHashValue[:0])
+			if !oneRoundTrip {
+				switch conn.preauthIntegrityHashId {
+				case SHA512:
+					h := sha512.New()
+					h.Write(s.preauthIntegrityHashValue[:])
+					h.Write(rr.pkt)
+					h.Sum(s.preauthIntegrityHashValue[:0])
+				}
 			}
 
 			signingKey := kdf(sessionKey, []byte("SMBSigningKey\x00"), s.preauthIntegrityHashValue[:])
@@ -230,26 +241,28 @@ func sessionSetup(conn *conn, i Initiator, ctx context.Context) (*session, error
 		}
 	}
 
-	pkt, err = s.recv(rr)
-	if err != nil {
-		return nil, err
-	}
+	if !oneRoundTrip {
+		pkt, err = s.recv(rr)
+		if err != nil {
+			return nil, err
+		}
 
-	res, err = accept(SMB2_SESSION_SETUP, pkt)
-	if err != nil {
-		return nil, err
-	}
+		res, err = accept(SMB2_SESSION_SETUP, pkt)
+		if err != nil {
+			return nil, err
+		}
 
-	r = SessionSetupResponseDecoder(res)
-	if r.IsInvalid() {
-		return nil, &InvalidResponseError{"broken session setup response format"}
-	}
+		r = SessionSetupResponseDecoder(res)
+		if r.IsInvalid() {
+			return nil, &InvalidResponseError{"broken session setup response format"}
+		}
 
-	if NtStatus(PacketCodec(pkt).Status()) != STATUS_SUCCESS {
-		return nil, &InvalidResponseError{"broken session setup response format"}
-	}
+		if NtStatus(PacketCodec(pkt).Status()) != STATUS_SUCCESS {
+			return nil, &InvalidResponseError{"broken session setup response format"}
+		}
 
-	s.sessionFlags = r.SessionFlags()
+		s.sessionFlags = r.SessionFlags()
+	}
 
 	// now, allow access from receiver
 	s.enableSession()
